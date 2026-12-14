@@ -18,6 +18,12 @@ import {
     type MediaRuntime,
     resolveMediaDelivery,
 } from '../lib/media-output.js';
+import {
+    MAX_REFERENCE_IMAGES,
+    referenceFields,
+    toReferenceImage,
+} from '../lib/reference-images.js';
+import { decodeImages } from '../lib/image-results.js';
 
 function defaultOutputPath(prefix: string, ext: string): string {
     const safe =
@@ -27,6 +33,13 @@ function defaultOutputPath(prefix: string, ext: string): string {
             .replace(/^-+|-+$/g, '')
             .slice(0, 40) || 'output';
     return path.join(os.tmpdir(), `ninerouter-${safe}-${Date.now()}${ext}`);
+}
+
+/** `out.png` -> `out-2.png`, used when one call writes several files. */
+function withSuffix(filePath: string, suffix: string): string {
+    if (!suffix) return filePath;
+    const ext = path.extname(filePath);
+    return `${filePath.slice(0, filePath.length - ext.length)}${suffix}${ext}`;
 }
 
 function extFromContentType(contentType: string | null, fallback: string): string {
@@ -65,49 +78,57 @@ function returnParam() {
 /** The fields a media tool reads off its handler context. */
 type ToolContext = { sessionId?: string; http?: { req?: Request } };
 
+type MediaFile = {
+    data: string;
+    filePath: string;
+    bytes: number;
+    contentType: string;
+};
+
 /**
- * Hand back a written file as a content block, a signed download URL, or the
- * path alone. A URL replaces `outputPath` because the client is on another host
- * and cannot open a path the server wrote.
+ * Hand back written files as content blocks, signed download URLs, or paths
+ * alone. A URL replaces `outputPath` because the client is on another host
+ * and cannot open a path the server wrote. One file keeps the flat
+ * `{ bytes, contentType, outputPath | url }` shape; several come back as
+ * `{ files: [...] }` in the same order as the content blocks.
  */
 async function mediaResult(input: {
     runtime: MediaRuntime;
     delivery: MediaDelivery;
     blockType: 'image' | 'audio';
-    data: string;
-    mimeType: string;
-    filePath: string;
-    bytes: number;
-    contentType: string;
+    files: MediaFile[];
     ctx: ToolContext | undefined;
 }): Promise<CallToolResult> {
     const content: CallToolResult['content'] = [];
-    if (input.delivery.inline) {
-        content.push({ type: input.blockType, data: input.data, mimeType: input.mimeType });
-    }
-
-    const details: Record<string, unknown> = {
-        bytes: input.bytes,
-        contentType: input.contentType,
-    };
-
-    if (input.delivery.url && input.runtime.expose) {
-        const exposed = input.runtime.expose({
-            path: input.filePath,
-            contentType: input.contentType,
-            fileName: path.basename(input.filePath),
-            sessionId: input.ctx?.sessionId,
-            request: input.ctx?.http?.req,
-        });
-        details.url = exposed.location;
-        if (exposed.expiresAt !== undefined) {
-            details.urlExpiresAt = new Date(exposed.expiresAt).toISOString();
+    const details = input.files.map((file) => {
+        if (input.delivery.inline) {
+            content.push({ type: input.blockType, data: file.data, mimeType: file.contentType });
         }
-    } else {
-        details.outputPath = input.filePath;
-    }
 
-    content.push({ type: 'text', text: toPrettyJson(details) });
+        const detail: Record<string, unknown> = {
+            bytes: file.bytes,
+            contentType: file.contentType,
+        };
+        if (input.delivery.url && input.runtime.expose) {
+            const exposed = input.runtime.expose({
+                path: file.filePath,
+                contentType: file.contentType,
+                fileName: path.basename(file.filePath),
+                sessionId: input.ctx?.sessionId,
+                request: input.ctx?.http?.req,
+            });
+            detail.url = exposed.location;
+            if (exposed.expiresAt !== undefined) {
+                detail.urlExpiresAt = new Date(exposed.expiresAt).toISOString();
+            }
+        } else {
+            detail.outputPath = file.filePath;
+        }
+        return detail;
+    });
+
+    const summary = details.length === 1 ? details[0] : { files: details };
+    content.push({ type: 'text', text: toPrettyJson(summary) });
     return { content };
 }
 
@@ -120,7 +141,7 @@ export function registerMediaTools(
         'generate_image',
         {
             description:
-                'Generate an image from a text prompt. Writes the file, then hands it back per `return`: a base64 content block under stdio (plus `{ outputPath, bytes, contentType }`), or a signed, time-limited download URL under HTTP. Omit `outputPath` to write to a temp file with extension auto-derived from upstream content-type (.png default).',
+                "Generate an image from a text prompt, optionally guided by reference images in `images`. Writes the file, then hands it back per `return`: a base64 content block under stdio (plus `{ outputPath, bytes, contentType }`), or a signed, time-limited download URL under HTTP. Omit `outputPath` to write to a temp file named after the prompt, with the extension of the image's actual format. With several images, the second and later files get a -2, -3 suffix.",
             inputSchema: z.object({
                 prompt: z.string().min(1).describe('Image prompt.'),
                 model: z
@@ -135,20 +156,105 @@ export function registerMediaTools(
                     .describe(
                         'Alias for `model`. Omit it to use the configured default_models.generate_image chain.',
                     ),
-                n: z.number().int().positive().max(10).optional().default(1),
-                size: z.string().optional().default('1024x1024'),
-                quality: z.enum(['standard', 'hd']).optional(),
+                images: z
+                    .array(z.string().min(1))
+                    .max(MAX_REFERENCE_IMAGES)
+                    .optional()
+                    .describe(
+                        'Reference images to edit or draw from. Each entry is a local file path or file:// URL (read on the server, sent inline), a data:image URL, or an http(s) URL (sent as is; some providers cannot fetch URLs, so prefer a file). PNG, JPEG, WebP or GIF. A download URL this server returned earlier is read from disk. Some models read a single reference, so pass one image to those; models without reference support ignore them.',
+                    ),
+                n: z
+                    .number()
+                    .int()
+                    .positive()
+                    .max(10)
+                    .optional()
+                    .default(1)
+                    .describe(
+                        'Number of images. Each is written to its own file; the second and later get a -2, -3 suffix.',
+                    ),
+                size: z
+                    .string()
+                    .optional()
+                    .describe(
+                        'Image size, passed to the provider as is, for example 1024x1024 or 1536x1024. gpt-image models also take auto. Omit it to use the provider default.',
+                    ),
+                quality: z
+                    .string()
+                    .optional()
+                    .describe(
+                        'Quality level, passed to the provider as is: low, medium, high or auto for gpt-image models, standard or hd for dall-e-3. Omit it to use the provider default.',
+                    ),
+                background: z
+                    .string()
+                    .optional()
+                    .describe(
+                        'Background, passed as is: transparent, opaque or auto on gpt-image models. Transparent needs png or webp output.',
+                    ),
+                outputFormat: z
+                    .string()
+                    .optional()
+                    .describe(
+                        'Image format to ask the provider for, passed as is: png, jpeg or webp on the models that support it. The written file follows the format that actually comes back.',
+                    ),
+                style: z
+                    .string()
+                    .optional()
+                    .describe(
+                        'Style, passed as is: vivid or natural for dall-e-3, a style preset name for Stability models.',
+                    ),
+                negativePrompt: z
+                    .string()
+                    .optional()
+                    .describe(
+                        'What the image should leave out, on models that accept a negative prompt.',
+                    ),
+                seed: z
+                    .number()
+                    .int()
+                    .nonnegative()
+                    .optional()
+                    .describe('Seed for repeatable results, on models that accept one.'),
+                resolution: z
+                    .string()
+                    .optional()
+                    .describe(
+                        'Output resolution tier, for example 1k, 2k or 4k, on models that offer tiers.',
+                    ),
+                imageDetail: z
+                    .string()
+                    .optional()
+                    .describe(
+                        'How closely the model reads the reference images: low, high or auto. Only used with `images`, on gpt-image models.',
+                    ),
                 outputPath: z
                     .string()
                     .optional()
                     .describe(
-                        'Where to write the image. Default: temp dir, extension derived from upstream content-type.',
+                        "Where to write the image. Default: temp dir, extension from the image's actual format.",
                     ),
                 return: returnParam(),
             }),
         },
         async (
-            { prompt, model, provider, n, size, quality, outputPath, return: returnMode },
+            {
+                prompt,
+                model,
+                provider,
+                images,
+                n,
+                size,
+                quality,
+                background,
+                outputFormat,
+                style,
+                negativePrompt,
+                seed,
+                resolution,
+                imageDetail,
+                outputPath,
+                return: returnMode,
+            },
             ctx,
         ) => {
             const userModel = model ?? provider;
@@ -161,41 +267,58 @@ export function registerMediaTools(
                 );
             }
 
-            const fetchImage = async (selectedModel: string) => {
+            // Read the references once, before the fallback loop tries each model.
+            const references = await Promise.all(
+                (images ?? []).map((ref) => toReferenceImage(ref, runtime.resolveLink)),
+            );
+
+            const fetchImages = async (selectedModel: string) => {
+                // Unset fields drop out of the JSON body, so each provider keeps its default.
                 const payload = (await requestJson(config, '/v1/images/generations', {
                     model: selectedModel,
                     prompt,
                     n,
                     size,
                     quality,
+                    background,
+                    output_format: outputFormat,
+                    style,
+                    negative_prompt: negativePrompt,
+                    seed,
+                    resolution,
+                    image_detail: imageDetail,
                     response_format: 'b64_json',
-                })) as {
-                    data?: Array<{ b64_json?: string }>;
-                };
+                    ...referenceFields(references),
+                })) as { data?: Parameters<typeof decodeImages>[0] };
 
-                const first = payload.data?.[0];
-                const b64 = first?.b64_json;
-                if (!b64) {
-                    throw new Error('Image response contained no b64_json data.');
-                }
-                const bytes = Buffer.from(b64, 'base64');
-                const contentType = 'image/png';
-                return { bytes, contentType, b64 };
+                return decodeImages(payload.data);
             };
 
-            const result = await tryModelsWithFallback(modelsToTry, fetchImage);
-            const ext = extFromContentType(result.contentType, '.png');
-            const resolvedPath = outputPath ?? defaultOutputPath(prompt, ext);
-            await writeFile(resolvedPath, result.bytes);
+            const results = await tryModelsWithFallback(modelsToTry, fetchImages);
+
+            // One timestamped stem for the whole call, so the files sort together.
+            const stem = outputPath ? undefined : defaultOutputPath(prompt, '');
+            const files = await Promise.all(
+                results.map(async (image, index) => {
+                    const suffix = index === 0 ? '' : `-${index + 1}`;
+                    const filePath = outputPath
+                        ? withSuffix(outputPath, suffix)
+                        : `${stem}${suffix}${extFromContentType(image.contentType, '.png')}`;
+                    await writeFile(filePath, image.bytes);
+                    return {
+                        data: image.bytes.toString('base64'),
+                        filePath,
+                        bytes: image.bytes.length,
+                        contentType: image.contentType,
+                    };
+                }),
+            );
+
             return await mediaResult({
                 runtime,
                 delivery: resolveMediaDelivery(returnMode, runtime),
                 blockType: 'image',
-                data: result.b64,
-                mimeType: result.contentType ?? 'image/png',
-                filePath: resolvedPath,
-                bytes: result.bytes.length,
-                contentType: result.contentType,
+                files,
                 ctx,
             });
         },
@@ -262,11 +385,14 @@ export function registerMediaTools(
                 runtime,
                 delivery: resolveMediaDelivery(returnMode, runtime),
                 blockType: 'audio',
-                data: result.b64,
-                mimeType: result.contentType,
-                filePath: resolvedPath,
-                bytes: result.bytes.length,
-                contentType: result.contentType,
+                files: [
+                    {
+                        data: result.b64,
+                        filePath: resolvedPath,
+                        bytes: result.bytes.length,
+                        contentType: result.contentType,
+                    },
+                ],
                 ctx,
             });
         },

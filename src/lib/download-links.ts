@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import type { ExposedFile, FileExposer, FileRequest } from './media-output.js';
+import type { ExposedFile, FileExposer, FileRequest, LinkResolver } from './media-output.js';
 
 /** How long a download URL stays valid. */
 export const DOWNLOAD_TTL_MS = 15 * 60 * 1000;
@@ -116,6 +116,37 @@ export function createUrlExposer(
             kind: 'url',
             expiresAt,
         };
+    };
+}
+
+/**
+ * Map a download URL this server minted back to the file it serves, so a
+ * caller can pass a generated image back in as a reference. The signature
+ * proves the link is ours, so any origin is accepted: `--public-url` or a
+ * proxy may have rewritten it.
+ */
+export function createLinkResolver(store: DownloadStore, filesPath: string): LinkResolver {
+    const filesSegment = filesPath.replace(/^\/+|\/+$/g, '');
+    return (value: string): string | undefined => {
+        let url: URL;
+        try {
+            url = new URL(value);
+        } catch {
+            return undefined;
+        }
+
+        const [segment, sessionId, id] = url.pathname.split('/').slice(-3);
+        if (segment !== filesSegment || !sessionId || !id) {
+            return undefined;
+        }
+
+        const entry = store.verify(
+            sessionId,
+            id,
+            Number(url.searchParams.get('exp')),
+            url.searchParams.get('sig') ?? '',
+        );
+        return entry?.path;
     };
 }
 

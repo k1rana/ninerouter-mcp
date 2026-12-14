@@ -8,7 +8,7 @@ import {
 import type { McpServer } from '@modelcontextprotocol/server';
 import { getConfig, resolveConfigPath } from './ninerouter-client.js';
 import type { NinerouterConfig } from './ninerouter-client.js';
-import { createUrlExposer, DownloadStore } from './lib/download-links.js';
+import { createLinkResolver, createUrlExposer, DownloadStore } from './lib/download-links.js';
 import { LOCAL_RUNTIME, type MediaRuntime } from './lib/media-output.js';
 import { buildServer, registerTools } from './server.js';
 
@@ -241,6 +241,7 @@ async function main(): Promise<void> {
                   args.publicUrl,
                   `http://${args.host}:${args.port}`,
               ),
+              resolveLink: createLinkResolver(downloads, FILES_PATH),
           }
         : LOCAL_RUNTIME;
 

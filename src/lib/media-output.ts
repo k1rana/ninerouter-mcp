@@ -30,11 +30,16 @@ export type ExposedFile = {
 /** Turns a written file into a signed download URL. */
 export type FileExposer = (file: FileRequest) => ExposedFile;
 
+/** Maps a download URL this server minted back to the file it serves. */
+export type LinkResolver = (url: string) => string | undefined;
+
 export type MediaRuntime = {
     /** True when the server serves over HTTP, so the client may not share its filesystem. */
     remote: boolean;
     /** Present only in remote mode. */
     expose?: FileExposer;
+    /** Present only in remote mode. */
+    resolveLink?: LinkResolver;
 };
 
 export const LOCAL_RUNTIME: MediaRuntime = { remote: false };

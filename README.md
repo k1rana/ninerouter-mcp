@@ -313,18 +313,32 @@ Fetch a URL and return it as markdown, text, or HTML.
 
 ### `generate_image`
 
-Text-to-image generation. Writes the file, then hands it back per `return`: a base64 content block plus `{ outputPath, bytes, contentType }` under stdio, or a signed download URL under HTTP. Omit `outputPath` to write to the OS temp dir.
+Text-to-image generation, optionally from reference images. Writes the file, then hands it back per `return`: a base64 content block plus `{ outputPath, bytes, contentType }` under stdio, or a signed download URL under HTTP. Omit `outputPath` to write to the OS temp dir.
 
-| Parameter    | Type   | Default     | Notes                                                                                                                      |
-| ------------ | ------ | ----------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `prompt`     | string | —           | Required.                                                                                                                  |
-| `model`      | string | —           | e.g. `openai/dall-e-3`, `gemini/gemini-3-pro-image-preview`.                                                               |
-| `provider`   | string | —           | Alias for `model`.                                                                                                         |
-| `n`          | number | `1`         | 1–10.                                                                                                                      |
-| `size`       | string | `1024x1024` |                                                                                                                            |
-| `quality`    | string | —           | `standard` or `hd`.                                                                                                        |
-| `outputPath` | string | OS tmpdir   | Where to write the file. Default `os.tmpdir()/ninerouter-<slug>-<ts>.<ext>`. Ext from content-type.                        |
-| `return`     | string | `auto`      | `auto` returns a content block under stdio and a URL under HTTP; `inline` forces the block; `path` returns the path alone. |
+Every image that comes back is saved, so `n: 3` gives three files. The second and later files get a `-2`, `-3` suffix, and the result becomes `{ files: [...] }`, one entry per file in the same order as the content blocks. A single image keeps the flat shape above. The file type comes from the image bytes, so a JPEG is saved as `.jpg` even when the provider labels it PNG. When a provider answers with a link instead of base64, the server downloads the image and saves it the same way.
+
+| Parameter        | Type     | Default   | Notes                                                                                                                         |
+| ---------------- | -------- | --------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `prompt`         | string   | —         | Required.                                                                                                                     |
+| `model`          | string   | —         | e.g. `openai/dall-e-3`, `gemini/gemini-3-pro-image-preview`.                                                                  |
+| `provider`       | string   | —         | Alias for `model`.                                                                                                            |
+| `images`         | string[] | —         | Up to 10 reference images: file paths, `file://` URLs, `data:image` URLs or http(s) URLs. See below.                          |
+| `n`              | number   | `1`       | 1–10. Each image gets its own file.                                                                                           |
+| `size`           | string   | —         | e.g. `1024x1024`, `1536x1024`; gpt-image models also take `auto`. Omit for the provider default.                              |
+| `quality`        | string   | —         | `low`, `medium`, `high` or `auto` for gpt-image models; `standard` or `hd` for dall-e-3. Omit for the provider default.       |
+| `background`     | string   | —         | `transparent`, `opaque` or `auto` on gpt-image models. Transparent needs png or webp output.                                  |
+| `outputFormat`   | string   | —         | `png`, `jpeg` or `webp`, on models that support it. The file follows the format that comes back.                              |
+| `style`          | string   | —         | `vivid` or `natural` for dall-e-3; a style preset name for Stability models.                                                  |
+| `negativePrompt` | string   | —         | What to leave out, on models that accept a negative prompt.                                                                   |
+| `seed`           | integer  | —         | Repeatable results, on models that accept a seed.                                                                             |
+| `resolution`     | string   | —         | Resolution tier such as `1k`, `2k` or `4k`, on models that offer tiers.                                                       |
+| `imageDetail`    | string   | —         | How closely gpt-image models read the `images`: `low`, `high` or `auto`.                                                      |
+| `outputPath`     | string   | OS tmpdir | Where to write the file. Default `os.tmpdir()/ninerouter-<slug>-<ts>.<ext>`, with the extension of the image's actual format. |
+| `return`         | string   | `auto`    | `auto` returns a content block under stdio and a URL under HTTP; `inline` forces the block; `path` returns the path alone.    |
+
+Reference images go to 9Router in the JSON body: one as `image`, several as `images`, which is how 9Router's providers read them. The server reads a local file itself and sends it as a data URL, the form most providers that take references can decode. It accepts PNG, JPEG, WebP and GIF, and checks the file's bytes rather than its extension. An http(s) URL goes out unchanged, and some providers cannot fetch one, so a file is the safer choice. Over HTTP, a download URL this server returned earlier is read back from disk, so an agent can hand a generated image straight back in for an edit.
+
+Not every model uses references. Models without support ignore them and return a plain text-to-image result, with no error. Some models read a single reference: given several, they use the first or none at all, so pass one image to those.
 
 ### `text_to_speech`
 
@@ -371,7 +385,7 @@ Generate embeddings for a string or a batch of strings.
 - **Fallback chain.** For every model-using tool: if `model`/`provider` is set, only that model is tried. Otherwise the chain in `default_models.<tool>` is tried in order. If all entries fail, the tool throws an `All models failed. Errors: ...` error that includes every per-model message.
 - **`model` and `provider` are both optional.** `provider` is an alias for `model`. When neither is set, the tool uses its configured `default_models.<tool>` chain. Set `model` only to force a single backend, because either one overrides the chain.
 - **Web ids come in two spellings.** 9Router's catalog publishes `tavily/search` and `tavily/fetch`, while its search and fetch endpoints want the provider itself (`tavily`). Both spellings work here: the action suffix is stripped before the request.
-- **Image and audio go to a file first, then to the caller.** `generate_image` and `text_to_speech` request `b64_json` / `mp3` from upstream and write the bytes to `outputPath` (or the OS temp dir if you omit it). Under stdio the caller gets an MCP `image` / `audio` content block plus `{ outputPath, bytes, contentType }`; under HTTP it gets a signed, 15-minute download URL instead, because a path the server wrote may not exist on the client's machine. Start HTTP with `--local` when the client does share the server's filesystem (one server, many agents on one host), and the server returns the stdio shape. Set `return` on either tool to force a shape. Extension is derived from upstream `content-type`.
+- **Image and audio go to a file first, then to the caller.** `generate_image` and `text_to_speech` request `b64_json` / `mp3` from upstream and write the bytes to `outputPath` (or the OS temp dir if you omit it). Under stdio the caller gets an MCP `image` / `audio` content block plus `{ outputPath, bytes, contentType }`; under HTTP it gets a signed, 15-minute download URL instead, because a path the server wrote may not exist on the client's machine. Start HTTP with `--local` when the client does share the server's filesystem (one server, many agents on one host), and the server returns the stdio shape. Set `return` on either tool to force a shape. Image files take their extension from the image bytes, audio files from the upstream `content-type`.
 - **Config file wins over env vars.** If you need different settings for a single run, prefer `--config` over exporting env vars.
 - **Local discovery fills in whichever setting is missing.** The base URL and the API key each take the config file value first, then the environment value, then a 9Router found on this machine. `base_url = "auto"` always uses the discovered URL, even when `NINEROUTER_URL` is set. The key lookup only goes to a loopback instance, and `--http` skips it unless `[discovery] api_key = true`.
 - **STT multipart upload.** The tool sends the audio as `multipart/form-data`; `fileName` only matters when the upstream provider inspects the filename.
