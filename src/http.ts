@@ -217,7 +217,19 @@ async function sendDownload(
 
 async function main(): Promise<void> {
     const args = parseHttpArgs(process.argv);
-    const config: NinerouterConfig = await getConfig({ configPath: args.configPath });
+    // The HTTP endpoint has no auth of its own, so it only carries a local
+    // 9Router key when the config opts in with `[discovery] api_key = true`.
+    const config: NinerouterConfig = await getConfig({
+        configPath: args.configPath,
+        discoverApiKeyByDefault: false,
+    });
+
+    if (config.source === 'discovered' || config.apiKeySource === 'discovered') {
+        console.error(
+            `9Router: ${config.baseUrl} (${config.source}), ` +
+                `api key ${config.apiKeySource ?? 'not set'}`,
+        );
+    }
 
     const downloads = args.local ? undefined : new DownloadStore();
     const runtime: MediaRuntime = downloads

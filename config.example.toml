@@ -7,6 +7,15 @@ base_url = "http://localhost:20128"
 # Optional API key (if your 9Router instance requires auth)
 # api_key = "sk-your-key-here"
 
+# Optional: use a 9Router running on this machine.
+# base_url and api_key each fall back to it when neither this file nor the
+# environment sets them. base_url = "auto" always uses the discovered URL.
+# [discovery]
+# enabled = true
+# ports = [20128]
+# timeout_ms = 1500
+# api_key = true   # default true; under --http, default false
+
 # Default models for each tool (optional)
 # Can be a single string or array of strings for fallback
 # If user doesn't specify a model, these will be tried in order

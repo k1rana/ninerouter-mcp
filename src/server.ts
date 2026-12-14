@@ -38,6 +38,13 @@ async function main(): Promise<void> {
     const configPath = resolveConfigPath(process.argv);
     const config = await getConfig({ configPath });
 
+    if (config.source === 'discovered' || config.apiKeySource === 'discovered') {
+        console.error(
+            `9Router: ${config.baseUrl} (${config.source}), ` +
+                `api key ${config.apiKeySource ?? 'not set'}`,
+        );
+    }
+
     const server = buildServer();
     registerTools(server, config);
 

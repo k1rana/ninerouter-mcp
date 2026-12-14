@@ -77,13 +77,14 @@ mcp_servers:
 
 ## Configuration
 
-The server needs a 9Router base URL. Optionally it accepts an API key and default-model fallbacks for each tool.
+The server needs a 9Router base URL, plus an API key if the instance requires one. Each can come from the config file, the environment, or a 9Router running on this machine (see [Local discovery](#local-discovery)). Default-model fallbacks for each tool are optional.
 
 Sources, in priority order (highest first):
 
 1. CLI flag `--config <path>` (or `--config-file`, `-c`, `NINEROUTER_CONFIG` env)
 2. `~/.config/ninerouter-mcp/config.toml`
 3. Environment variables: `NINEROUTER_URL`, `NINEROUTER_KEY`
+4. Local discovery, for the base URL or key that none of the above sets
 
 If the config file exists, it wins over environment variables.
 
@@ -118,7 +119,7 @@ export NINEROUTER_KEY=sk-...     # optional
 ### Manual setup (config file)
 
 ```toml
-# 9Router base URL (required)
+# 9Router base URL (required unless you use local discovery)
 base_url = "http://localhost:20128"
 
 # Optional API key
@@ -156,6 +157,41 @@ Point to a non-default config file:
 npx -y ninerouter-mcp --config /path/to/config.toml
 # or
 NINEROUTER_CONFIG=/path/to/config.toml npx -y ninerouter-mcp
+```
+
+### Local discovery
+
+The server looks up the base URL and the API key separately. When neither the config file nor the environment sets one, it asks a 9Router running on this machine.
+
+| Setting  | Config file | Environment      | Local discovery                                                                          |
+| -------- | ----------- | ---------------- | ---------------------------------------------------------------------------------------- |
+| Base URL | `base_url`  | `NINEROUTER_URL` | used when both are unset, or when `base_url = "auto"`                                    |
+| API key  | `api_key`   | `NINEROUTER_KEY` | used when both are unset and the base URL is loopback; off under `--http` unless enabled |
+
+A config file with only `base_url = "http://localhost:20128"` still gets a key when that 9Router requires one. A config file with only `api_key` still finds the instance.
+
+```toml
+# Neither key nor base_url: both come from the local instance
+[discovery]
+enabled = true
+ports = [20128]   # ports to probe
+timeout_ms = 1500 # per-request timeout
+api_key = true    # read the local instance's API key (default false under --http)
+```
+
+Discovery probes `127.0.0.1` and `localhost` on each port, in order, and takes the first one that answers `{"ok":true}` on `/api/health` or serves the 9Router dashboard.
+
+For the key, the server builds the same machine-scoped token the `9router` CLI uses, from files in the 9Router data directory (`%APPDATA%\9router` on Windows, `~/.9router` elsewhere), and asks the instance for its keys on `/api/keys`. You don't copy a key by hand. If the instance has several keys, the server picks an active key with no per-model allow list, because every tool shares the one key.
+
+The token grants admin access to your 9Router, so the server limits where it goes:
+
+- The server sends it only when no key is configured, and only to a loopback `base_url` (`localhost`, `127.0.0.1`, `::1`) that answers as 9Router. A LAN or remote `base_url` never gets it.
+- Under `--http` the server skips the key lookup by default. The MCP endpoint has no auth of its own, so anyone who reaches it could spend that key. Set `[discovery] api_key = true` to turn the lookup on, or set the key yourself.
+
+To see which URL and key the server would use, without starting it:
+
+```bash
+npx ninerouter-mcp discover
 ```
 
 ## Run
@@ -337,13 +373,16 @@ Generate embeddings for a string or a batch of strings.
 - **Web ids come in two spellings.** 9Router's catalog publishes `tavily/search` and `tavily/fetch`, while its search and fetch endpoints want the provider itself (`tavily`). Both spellings work here: the action suffix is stripped before the request.
 - **Image and audio go to a file first, then to the caller.** `generate_image` and `text_to_speech` request `b64_json` / `mp3` from upstream and write the bytes to `outputPath` (or the OS temp dir if you omit it). Under stdio the caller gets an MCP `image` / `audio` content block plus `{ outputPath, bytes, contentType }`; under HTTP it gets a signed, 15-minute download URL instead, because a path the server wrote may not exist on the client's machine. Start HTTP with `--local` when the client does share the server's filesystem (one server, many agents on one host), and the server returns the stdio shape. Set `return` on either tool to force a shape. Extension is derived from upstream `content-type`.
 - **Config file wins over env vars.** If you need different settings for a single run, prefer `--config` over exporting env vars.
+- **Local discovery fills in whichever setting is missing.** The base URL and the API key each take the config file value first, then the environment value, then a 9Router found on this machine. `base_url = "auto"` always uses the discovered URL, even when `NINEROUTER_URL` is set. The key lookup only goes to a loopback instance, and `--http` skips it unless `[discovery] api_key = true`.
 - **STT multipart upload.** The tool sends the audio as `multipart/form-data`; `fileName` only matters when the upstream provider inspects the filename.
 - **`list_models` is trimmed and cached.** The tool caps its output (default `20`) and keeps the full upstream list in memory for about a minute. This is not server-side pagination: `/v1/models` ignores query params and always returns the whole catalog. The cap protects the context window, and the cache protects latency, since 9Router rebuilds the catalog on every request (observed ~7s, even for `/v1/models/<kind>`, which returns a tiny body). Pass `refresh: true` to force a refetch.
 - **Config is read once at startup.** Edit `config.toml` or change `NINEROUTER_URL` / `NINEROUTER_KEY`, then restart the MCP server in your client. Hot-reload is not implemented.
 
 ## Troubleshooting
 
-- **`NINEROUTER_URL is required`**: set the env var or create `~/.config/ninerouter-mcp/config.toml` with `base_url`.
+- **`NINEROUTER_URL is required`**: discovery is off (`[discovery] enabled = false`) and no base URL is set. Set the env var or add `base_url` to `~/.config/ninerouter-mcp/config.toml`.
+- **`No local 9Router instance found`**: no 9Router answered on the probed ports. Start one (`npx 9router`), add its port to `[discovery] ports`, or set `base_url`.
+- **401 on a local instance**: the instance requires a key and none was configured or found. Check `npx ninerouter-mcp discover`, then set `api_key` or `NINEROUTER_KEY`. Under `--http`, the local key is only used with `[discovery] api_key = true`.
 - **`No model specified and no default_models.<tool> configured`**: either pass `model` in the call or add a `default_models` entry to your config.
 - **`All models failed. Errors: ...`**: every fallback model returned an error; the aggregated message includes each one for diagnosis.
 - **Auth errors (401/403)**: your 9Router instance requires a key; set `NINEROUTER_KEY` or `api_key` in the config file.
@@ -363,16 +402,19 @@ Project layout:
 
 ```
 src/
-  index.ts               # bin entry; dispatches create-config or server
+  index.ts               # bin entry; dispatches create-config, discover or server
   server.ts              # McpServer setup
   ninerouter-client.ts   # config + HTTP helpers
   create-config.ts       # `ninerouter-mcp create-config` subcommand
+  discover.ts            # `ninerouter-mcp discover` subcommand
+  lib/
+    discovery.ts         # local 9Router discovery + API key lookup
+    common.ts            # shared fallback + json helpers
   tools/
     models.ts            # list_models
     web.ts               # web_search, web_fetch
     media.ts             # generate_image, text_to_speech, speech_to_text
     embeddings.ts        # embeddings
-    common.ts            # shared fallback + json helpers
 config.example.toml      # sample config (mirrors create-config output)
 ```
 

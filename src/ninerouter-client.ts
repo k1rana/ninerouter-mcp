@@ -2,10 +2,21 @@ import { access, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { parse as parseToml } from 'toml';
+import {
+    DEFAULT_DISCOVERY_PORTS,
+    DEFAULT_DISCOVERY_TIMEOUT_MS,
+    discoverLocalInstance,
+    isLoopbackBaseUrl,
+    lookupLocalApiKey,
+} from './lib/discovery.js';
 
 export type NinerouterConfig = {
     baseUrl: string;
     apiKey?: string;
+    /** Where `baseUrl` came from: the config sources, or a local instance. */
+    source: 'configured' | 'discovered';
+    /** Where `apiKey` came from, absent when no key was found. */
+    apiKeySource?: 'configured' | 'discovered';
     defaultModels?: {
         webSearch?: string[];
         webFetch?: string[];
@@ -41,10 +52,31 @@ export type NinerouterConfigFile = {
         offset?: number;
         cache_ttl_seconds?: number;
     };
+    discovery?: {
+        enabled?: boolean;
+        ports?: number[];
+        timeout_ms?: number;
+        /** Look up an API key from the local instance when none is configured. */
+        api_key?: boolean;
+    };
 };
 
 export type NinerouterConfigOptions = {
     configPath?: string;
+    /**
+     * Whether to look up a local API key when `[discovery] api_key` is unset.
+     * Defaults to true. The HTTP server passes false: its endpoint is open to
+     * whoever reaches it, so it only carries a key the user chose to give it.
+     */
+    discoverApiKeyByDefault?: boolean;
+};
+
+export type DiscoverySettings = {
+    enabled: boolean;
+    ports: number[];
+    timeoutMs: number;
+    /** Look up a local API key when none is configured. */
+    apiKey: boolean;
 };
 
 const DEFAULT_CONFIG_PATH = path.join(os.homedir(), '.config', 'ninerouter-mcp', 'config.toml');
@@ -112,19 +144,104 @@ async function loadConfigFile(configPath: string): Promise<NinerouterConfigFile 
     return parsed as NinerouterConfigFile;
 }
 
-export async function getConfig(options: NinerouterConfigOptions = {}): Promise<NinerouterConfig> {
+function resolveDiscoverySettings(
+    configFile: NinerouterConfigFile | null,
+    options: NinerouterConfigOptions,
+): DiscoverySettings {
+    const discoveryFile = configFile?.discovery;
+    return {
+        enabled: discoveryFile?.enabled !== false,
+        ports: discoveryFile?.ports?.length ? discoveryFile.ports : DEFAULT_DISCOVERY_PORTS,
+        timeoutMs:
+            typeof discoveryFile?.timeout_ms === 'number'
+                ? discoveryFile.timeout_ms
+                : DEFAULT_DISCOVERY_TIMEOUT_MS,
+        apiKey:
+            typeof discoveryFile?.api_key === 'boolean'
+                ? discoveryFile.api_key
+                : (options.discoverApiKeyByDefault ?? true),
+    };
+}
+
+/** The `[discovery]` settings `getConfig` would use, for reporting. */
+export async function getDiscoverySettings(
+    options: NinerouterConfigOptions = {},
+): Promise<DiscoverySettings> {
     const configFile = await loadConfigFile(options.configPath ?? DEFAULT_CONFIG_PATH);
+    return resolveDiscoverySettings(configFile, options);
+}
+
+/** An environment variable's value, with blank treated as unset. */
+function envValue(name: string): string | undefined {
+    return process.env[name]?.trim() || undefined;
+}
+
+export async function getConfig(options: NinerouterConfigOptions = {}): Promise<NinerouterConfig> {
+    const configPath = options.configPath ?? DEFAULT_CONFIG_PATH;
+    const configFile = await loadConfigFile(configPath);
     const baseUrlFromFile = configFile ? pickConfigValue(configFile, 'base_url') : undefined;
     const apiKeyFromFile = configFile ? pickConfigValue(configFile, 'api_key') : undefined;
 
-    const baseUrl = baseUrlFromFile ?? process.env.NINEROUTER_URL;
-    if (!baseUrl) {
+    const configuredBaseUrl = baseUrlFromFile ?? envValue('NINEROUTER_URL');
+    const configuredApiKey = apiKeyFromFile ?? envValue('NINEROUTER_KEY');
+
+    const {
+        enabled: discoveryEnabled,
+        ports: discoveryPorts,
+        timeoutMs: discoveryTimeoutMs,
+        apiKey: discoveryApiKey,
+    } = resolveDiscoverySettings(configFile, options);
+
+    // `auto` asks for a discovered URL even when the environment names one.
+    const wantsAuto = configuredBaseUrl?.toLowerCase() === 'auto';
+    if (wantsAuto && !discoveryEnabled) {
         throw new Error(
-            `NINEROUTER_URL is required. Set it in ${options.configPath ?? DEFAULT_CONFIG_PATH} or as an environment variable.`,
+            `base_url is "auto" but discovery is disabled in ${configPath}. ` +
+                `Enable it with [discovery] enabled = true, or set an explicit base_url.`,
         );
     }
 
-    const apiKey = apiKeyFromFile ?? process.env.NINEROUTER_KEY?.trim();
+    const needsUrl = wantsAuto || !configuredBaseUrl;
+    if (needsUrl && !discoveryEnabled) {
+        throw new Error(
+            `NINEROUTER_URL is required. Set it in ${configPath} or as an environment variable.`,
+        );
+    }
+
+    const discovered = needsUrl
+        ? await discoverLocalInstance({
+              ports: discoveryPorts,
+              timeoutMs: discoveryTimeoutMs,
+          })
+        : null;
+
+    // `auto` never falls back to the literal string as a URL.
+    if (needsUrl && !discovered) {
+        throw new Error(
+            `No local 9Router instance found on ports ${discoveryPorts.join(', ')}. ` +
+                `Set base_url in ${configPath} or NINEROUTER_URL to point at a 9Router instance.`,
+        );
+    }
+
+    const baseUrl = discovered?.baseUrl ?? (configuredBaseUrl as string);
+    const source: NinerouterConfig['source'] = discovered ? 'discovered' : 'configured';
+
+    // A local instance may require a key the config never named. The token
+    // that reads it is machine-scoped, so it only goes to a loopback URL, and
+    // only when no key was configured.
+    const discoveredKey =
+        !configuredApiKey && discoveryEnabled && discoveryApiKey && isLoopbackBaseUrl(baseUrl)
+            ? await lookupLocalApiKey(baseUrl, {
+                  timeoutMs: discoveryTimeoutMs,
+                  verified: Boolean(discovered),
+              })
+            : undefined;
+    const apiKey = configuredApiKey ?? discoveredKey;
+    const apiKeySource: NinerouterConfig['apiKeySource'] = configuredApiKey
+        ? 'configured'
+        : discoveredKey
+          ? 'discovered'
+          : undefined;
 
     // Convert snake_case to camelCase and normalize string to array
     const normalizeToArray = (value: string | string[] | undefined): string[] | undefined => {
@@ -158,6 +275,8 @@ export async function getConfig(options: NinerouterConfigOptions = {}): Promise<
     return {
         baseUrl: normalizeBaseUrl(baseUrl),
         apiKey: apiKey ? apiKey : undefined,
+        source,
+        apiKeySource,
         defaultModels,
         listModels,
     };
